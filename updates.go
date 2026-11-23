@@ -24,6 +24,10 @@ import (
 // software versions
 const defaultUpdatesCacheTime = 12 * time.Hour
 
+// wfVersionURL is the endpoint that returns the latest released version of
+// writefreely
+const wfVersionURL = "https://version.writefreely.org"
+
 // updatesCache holds data about current and new releases of the writefreely
 // software
 type updatesCache struct {
@@ -33,6 +37,8 @@ type updatesCache struct {
 	latestVersion  string
 	currentVersion string
 	checkError     error
+	// versionURL is the endpoint queried for the latest released version
+	versionURL string
 }
 
 // CheckNow asks for the latest released version of writefreely and updates
@@ -45,7 +51,7 @@ func (uc *updatesCache) CheckNow() error {
 	uc.mu.Lock()
 	defer uc.mu.Unlock()
 	uc.lastCheck = time.Now()
-	latestRemote, err := newVersionCheck()
+	latestRemote, err := newVersionCheck(uc.versionURL)
 	if err != nil {
 		log.Error("[update check] Failed: %v", err)
 		uc.checkError = err
@@ -95,11 +101,13 @@ func wfReleaseNotesURL(v string) string {
 	return "https://blog.writefreely.org/version-" + strings.Join(seg, "-")
 }
 
-// newUpdatesCache returns an initialized updates cache
-func newUpdatesCache(expiry time.Duration) *updatesCache {
+// newUpdatesCache returns an initialized updates cache, which checks versionURL
+// for the latest released version
+func newUpdatesCache(expiry time.Duration, versionURL string) *updatesCache {
 	cache := updatesCache{
 		frequency:      expiry,
 		currentVersion: "v" + softwareVer,
+		versionURL:     versionURL,
 	}
 	go cache.CheckNow()
 	return &cache
@@ -109,14 +117,14 @@ func newUpdatesCache(expiry time.Duration) *updatesCache {
 // It uses the defaultUpdatesCacheTime for the cache expiry
 func (app *App) InitUpdates() {
 	if app.cfg.App.UpdateChecks {
-		app.updates = newUpdatesCache(defaultUpdatesCacheTime)
+		app.updates = newUpdatesCache(defaultUpdatesCacheTime, wfVersionURL)
 	}
 }
 
-func newVersionCheck() (string, error) {
-	res, err := http.Get("https://version.writefreely.org")
+func newVersionCheck(url string) (string, error) {
+	res, err := http.Get(url)
 	if debugging {
-		log.Info("[update check] GET https://version.writefreely.org")
+		log.Info("[update check] GET %s", url)
 	}
 	// TODO: return error if statusCode != OK
 	if err == nil && res.StatusCode == http.StatusOK {

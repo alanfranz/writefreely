@@ -1,13 +1,28 @@
 package writefreely
 
 import (
-	"regexp"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 )
 
+// newVersionServer starts a local stand-in for version.writefreely.org that
+// always reports latest as the latest released version.
+func newVersionServer(t *testing.T, latest string) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, latest)
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
 func TestUpdatesRoundTrip(t *testing.T) {
-	cache := newUpdatesCache(defaultUpdatesCacheTime)
+	const remoteLatest = "v0.16.0"
+	srv := newVersionServer(t, remoteLatest)
+	cache := newUpdatesCache(defaultUpdatesCacheTime, srv.URL)
 	t.Run("New Updates Cache", func(t *testing.T) {
 
 		if cache == nil {
@@ -38,8 +53,18 @@ func TestUpdatesRoundTrip(t *testing.T) {
 	})
 
 	t.Run("Check Now", func(t *testing.T) {
-		// ensure time between init and next check
-		time.Sleep(1 * time.Second)
+		// Wait for the background check started by newUpdatesCache to finish:
+		// it sets lastCheck while holding the lock for the whole check.
+		deadline := time.Now().Add(5 * time.Second)
+		cache.mu.Lock()
+		for cache.lastCheck.IsZero() {
+			cache.mu.Unlock()
+			if time.Now().After(deadline) {
+				t.Fatal("Background update check didn't run")
+			}
+			time.Sleep(10 * time.Millisecond)
+			cache.mu.Lock()
+		}
 
 		prevLastCheck := cache.lastCheck
 
@@ -47,6 +72,10 @@ func TestUpdatesRoundTrip(t *testing.T) {
 		prevLatestVer := "v0.8.1"
 		cache.latestVersion = prevLatestVer
 		cache.currentVersion = "v0.8.0"
+		cache.mu.Unlock()
+
+		// ensure time between the background check and the next one
+		time.Sleep(10 * time.Millisecond)
 
 		err := cache.CheckNow()
 		if err != nil {
@@ -61,13 +90,12 @@ func TestUpdatesRoundTrip(t *testing.T) {
 			t.Fatal("Last check should be newer than previous")
 		}
 
-		if prevLatestVer == cache.latestVersion {
-			t.Fatal("expected latestVersion to update")
+		if cache.latestVersion != remoteLatest {
+			t.Fatalf("Expected latestVersion to update to %s, got %s", remoteLatest, cache.latestVersion)
 		}
 
-		reg := regexp.MustCompile(`^https:\/\/blog.writefreely.org\/version(-\d+){1,}$`)
-		if url := cache.ReleaseNotesURL(); !reg.MatchString(url) {
-			t.Fatalf("Malformed Release URL: %s", url)
+		if url, want := cache.ReleaseNotesURL(), "https://blog.writefreely.org/version-0-16"; url != want {
+			t.Fatalf("Got release notes URL %s, want %s", url, want)
 		}
 
 	})
@@ -84,4 +112,26 @@ func TestUpdatesRoundTrip(t *testing.T) {
 			t.Fatalf("Malformed latest version. Expected: %s but got: %s", cache.latestVersion, gotLatest)
 		}
 	})
+}
+
+func TestUpdatesCheckUnreachable(t *testing.T) {
+	// Point at a server that's no longer listening.
+	srv := httptest.NewServer(http.NotFoundHandler())
+	srv.Close()
+
+	cache := &updatesCache{
+		frequency:      defaultUpdatesCacheTime,
+		currentVersion: "v0.8.0",
+		latestVersion:  "v0.8.1",
+		versionURL:     srv.URL,
+	}
+	if err := cache.CheckNow(); err == nil {
+		t.Fatal("Expected an error when the version server is unreachable")
+	}
+	if cache.checkError == nil {
+		t.Error("Expected checkError to be recorded")
+	}
+	if cache.latestVersion != "v0.8.1" {
+		t.Errorf("latestVersion changed to %s after a failed check", cache.latestVersion)
+	}
 }
